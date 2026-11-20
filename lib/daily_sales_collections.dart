@@ -1,5 +1,6 @@
 // Read-only, offline-first period dashboard. No writes to existing data stores.
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -23,6 +24,18 @@ class _CollectionEntry {
 
 class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
   String _period = 'Daily';
+  String _paperSize = '58mm Thermal';
+
+  bool get _thermalPaper => _paperSize == '58mm Thermal';
+  PdfPageFormat get _selectedPageFormat {
+    switch (_paperSize) {
+      case 'A4': return PdfPageFormat.a4;
+      case 'Legal (Bond)': return const PdfPageFormat(612, 1008);
+      case '58mm Thermal': return PdfPageFormat(58 * PdfPageFormat.mm, 297 * PdfPageFormat.mm);
+      default: return PdfPageFormat.letter;
+    }
+  }
+
   DateTime _anchor = DateTime.now();
   bool _loading = true;
   String? _error;
@@ -83,85 +96,105 @@ class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
     if (chosen != null && mounted) setState(() => _anchor = chosen);
   }
 
-  Widget _metric(String label, String value, IconData icon, Color tint) =>
-      Container(
-        width: 235,
-        constraints: const BoxConstraints(minHeight: 128),
-        padding: const EdgeInsets.all(18),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: const Color(0xFFE0EAE3)),
-          boxShadow: const [BoxShadow(color: Color(0x0A163E28), blurRadius: 18, offset: Offset(0, 5))],
-        ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Container(
-              padding: const EdgeInsets.all(9),
-              decoration: BoxDecoration(color: tint.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(12)),
-              child: Icon(icon, size: 20, color: tint),
-            ),
-            const SizedBox(width: 10),
-            Expanded(child: Text(label, style: const TextStyle(color: Color(0xFF607469), fontSize: 12, fontWeight: FontWeight.w600))),
-          ]),
-          const SizedBox(height: 15),
-          FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft,
-            child: Text(value, style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w800, color: Color(0xFF1B2B24)))),
-        ]),
-      );
+  Widget _metric(String label, String value) => Container(
+    width: 220, padding: const EdgeInsets.all(16),
+    decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: const Color(0xFFE2E9E5))),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(label, style: const TextStyle(color: Color(0xFF66786F), fontSize: 12)),
+      const SizedBox(height: 7), Text(value, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+    ]),
+  );
 
-  Widget _recordCard({required IconData icon, required String title,
-    required String subtitle, required String amount}) => Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-        child: ListTile(
-          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          leading: CircleAvatar(
-            backgroundColor: const Color(0xFFE7F3EA),
-            child: Icon(icon, color: const Color(0xFF176B45)),
-          ),
-          title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
-          subtitle: Padding(padding: const EdgeInsets.only(top: 5), child: Text(subtitle)),
-          isThreeLine: true,
-          trailing: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 125),
-            child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerRight,
-              child: Text(amount, style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF176B45))))),
-        ),
-      ),
-    );
-
-  Future<void> _printReport() async {
+  Future<Uint8List> _reportPdf() async {
     final sales = _periodSales;
     final collections = _periodCollections;
     final salesTotal = sales.fold<double>(0, (sum, sale) => sum + sale.total);
     final collected = collections.fold<double>(0, (sum, entry) => sum + entry.amount);
     final currentBalance = sales.fold<double>(0, (sum, sale) => sum + sale.consumerBalance);
     final pdf = pw.Document();
-    pdf.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4, build: (_) => [
-      pw.Text('Meat Livestock - $_period Sales & Collections',
-        style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
-      pw.SizedBox(height: 8),
-      pw.Text('Period: ${_date.format(_start)} to ${_date.format(_end.subtract(const Duration(days: 1)))}'),
-      pw.Text('Sales: PHP ${salesTotal.toStringAsFixed(2)} | Collections: PHP ${collected.toStringAsFixed(2)}'),
-      pw.Text('Current outstanding balance for period sales: PHP ${currentBalance.toStringAsFixed(2)}'),
-      pw.SizedBox(height: 14),
-      pw.Text('Sales', style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-      pw.TableHelper.fromTextArray(headers: ['Date','Customer','Product','Total','Current balance'],
-        data: sales.map((s) => [s.createdAt.substring(0, s.createdAt.length < 10 ? s.createdAt.length : 10),
-          s.customerName, s.product, s.total.toStringAsFixed(2), s.consumerBalance.toStringAsFixed(2)]).toList(),
-        cellStyle: const pw.TextStyle(fontSize: 8)),
-      pw.SizedBox(height: 14),
-      pw.Text('Collections', style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-      pw.TableHelper.fromTextArray(headers: ['Date','Customer','Method','Amount'],
-        data: collections.map((e) => [_date.format(e.date), e.sale.customerName,
-          '${e.method}${e.inferred ? " (inferred date)" : ""}', e.amount.toStringAsFixed(2)]).toList(),
-        cellStyle: const pw.TextStyle(fontSize: 8)),
-      pw.SizedBox(height: 10),
-      pw.Text('Initial payment dates are inferred from sale dates. Balances are current, not historical period-end balances.',
-        style: const pw.TextStyle(fontSize: 8)),
-    ]));
-    await Printing.layoutPdf(onLayout: (_) => pdf.save());
+    final thermal = _thermalPaper;
+    final small = thermal ? 7.0 : 9.0;
+    final range = '${_date.format(_start)} to ${_date.format(_end.subtract(const Duration(days: 1)))}';
+    pdf.addPage(pw.MultiPage(
+      pageFormat: _selectedPageFormat,
+      margin: pw.EdgeInsets.all(thermal ? 8 : 36),
+      build: (_) => [
+        pw.Text('MEAT LIVESTOCK', style: pw.TextStyle(fontSize: thermal ? 10 : 18, fontWeight: pw.FontWeight.bold)),
+        pw.Text('$_period Sales & Collections', style: pw.TextStyle(fontSize: thermal ? 8 : 13, fontWeight: pw.FontWeight.bold)),
+        pw.SizedBox(height: 6),
+        pw.Text(range, style: pw.TextStyle(fontSize: small)),
+        pw.Text('Sales: PHP ${salesTotal.toStringAsFixed(2)}', style: pw.TextStyle(fontSize: small)),
+        pw.Text('Collected: PHP ${collected.toStringAsFixed(2)}', style: pw.TextStyle(fontSize: small)),
+        pw.Text('Current balance: PHP ${currentBalance.toStringAsFixed(2)}', style: pw.TextStyle(fontSize: small)),
+        pw.SizedBox(height: 10),
+        pw.Text('SALES', style: pw.TextStyle(fontSize: small + 1, fontWeight: pw.FontWeight.bold)),
+        if (thermal) ...[
+          for (final sale in sales) ...[
+            pw.Divider(),
+            pw.Text('${sale.customerName} / ${sale.product}', style: pw.TextStyle(fontSize: small)),
+            pw.Text('${sale.createdAt.length >= 10 ? sale.createdAt.substring(0, 10) : sale.createdAt}  PHP ${sale.total.toStringAsFixed(2)}', style: pw.TextStyle(fontSize: small)),
+            pw.Text('Balance: PHP ${sale.consumerBalance.toStringAsFixed(2)}', style: pw.TextStyle(fontSize: small)),
+          ],
+        ] else pw.TableHelper.fromTextArray(
+          headers: ['Date', 'Customer', 'Product', 'Total', 'Current balance'],
+          data: sales.map((sale) => [sale.createdAt.length >= 10 ? sale.createdAt.substring(0, 10) : sale.createdAt,
+            sale.customerName, sale.product, sale.total.toStringAsFixed(2), sale.consumerBalance.toStringAsFixed(2)]).toList(),
+          cellStyle: const pw.TextStyle(fontSize: 8)),
+        pw.SizedBox(height: 12),
+        pw.Text('COLLECTIONS', style: pw.TextStyle(fontSize: small + 1, fontWeight: pw.FontWeight.bold)),
+        if (thermal) ...[
+          for (final entry in collections) ...[
+            pw.Divider(),
+            pw.Text(entry.sale.customerName, style: pw.TextStyle(fontSize: small)),
+            pw.Text('${_date.format(entry.date)} PHP ${entry.amount.toStringAsFixed(2)}', style: pw.TextStyle(fontSize: small)),
+            pw.Text('${entry.method}${entry.inferred ? " (inferred date)" : ""}', style: pw.TextStyle(fontSize: small)),
+          ],
+        ] else pw.TableHelper.fromTextArray(
+          headers: ['Date', 'Customer', 'Method', 'Amount'],
+          data: collections.map((entry) => [_date.format(entry.date), entry.sale.customerName,
+            '${entry.method}${entry.inferred ? " (inferred date)" : ""}', entry.amount.toStringAsFixed(2)]).toList(),
+          cellStyle: const pw.TextStyle(fontSize: 8)),
+        pw.SizedBox(height: 10),
+        pw.Text('Initial payment dates may be inferred from sale dates. Balances are current, not historical period-end balances.',
+          style: pw.TextStyle(fontSize: thermal ? 6 : 8)),
+      ],
+    ));
+    return pdf.save();
+  }
+
+  Future<void> _printReport() async {
+    try {
+      await Printing.layoutPdf(onLayout: (_) => _reportPdf(), name: 'livestock_daily_sales_collections');
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Printing failed: $error')));
+    }
+  }
+
+  Future<void> _exportPdf() async {
+    try {
+      await Printing.sharePdf(bytes: await _reportPdf(),
+        filename: 'livestock_${_period.toLowerCase()}_sales_collections_${_date.format(_start)}.pdf');
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('PDF export failed: $error')));
+    }
+  }
+
+  Future<void> _copyCsv() async {
+    String csv(String value) => '"${value.replaceAll('"', '""')}"';
+    final lines = <String>[
+      'Type,Date,Customer,Product or method,Total,Current balance',
+      for (final sale in _periodSales)
+        ['Sale', sale.createdAt, sale.customerName, sale.product,
+          sale.total.toStringAsFixed(2), sale.consumerBalance.toStringAsFixed(2)].map(csv).join(','),
+      for (final entry in _periodCollections)
+        ['Collection', _date.format(entry.date), entry.sale.customerName,
+          '${entry.method}${entry.inferred ? " (inferred date)" : ""}',
+          entry.amount.toStringAsFixed(2), ''].map(csv).join(','),
+    ];
+    await Clipboard.setData(ClipboardData(text: lines.join('\r\n')));
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Daily Sales & Collections CSV copied to clipboard.')));
   }
 
   @override
@@ -171,23 +204,10 @@ class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
     final total = periodSales.fold<double>(0, (sum, s) => sum + s.total);
     final collected = collections.fold<double>(0, (sum, e) => sum + e.amount);
     final balance = periodSales.fold<double>(0, (sum, s) => sum + s.consumerBalance);
-    return ListView(padding: EdgeInsets.symmetric(horizontal: MediaQuery.sizeOf(context).width < 600 ? 14 : 28, vertical: 24), children: [
-      Container(
-        padding: const EdgeInsets.all(22),
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(colors: [Color(0xFF176B45), Color(0xFF2C9362)]),
-          borderRadius: BorderRadius.circular(22),
-        ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Icon(Icons.analytics_outlined, color: Colors.white, size: 30),
-          const SizedBox(height: 10),
-          Text('Daily Sales & Collections', style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-            color: Colors.white, fontWeight: FontWeight.w800)),
-          const SizedBox(height: 7),
-          const Text('Offline-first tracking from saved records. Online synchronization remains unchanged.',
-            style: TextStyle(color: Color(0xFFE0F2E5))),
-        ]),
-      ),
+    return ListView(padding: const EdgeInsets.all(24), children: [
+      Text('Daily Sales & Collections', style: Theme.of(context).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.bold)),
+      const SizedBox(height: 6),
+      const Text('Offline-first tracking from saved records. Online synchronization remains unchanged.'),
       const SizedBox(height: 18),
       Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.center, children: [
         SegmentedButton<String>(segments: const [
@@ -197,8 +217,19 @@ class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
         ], selected: {_period}, onSelectionChanged: (v) => setState(() => _period = v.first)),
         OutlinedButton.icon(onPressed: _pickDate, icon: const Icon(Icons.event), label: Text(_date.format(_anchor))),
         OutlinedButton.icon(onPressed: _loading ? null : _refresh, icon: const Icon(Icons.refresh), label: const Text('Refresh')),
+        SizedBox(width: 225, child: DropdownButtonFormField<String>(
+          value: _paperSize, isExpanded: true,
+          decoration: const InputDecoration(labelText: 'Paper size', border: OutlineInputBorder()),
+          items: ['58mm Thermal', 'Letter (Bond)', 'Legal (Bond)', 'A4']
+              .map((size) => DropdownMenuItem(value: size, child: Text(size))).toList(),
+          onChanged: (size) => setState(() => _paperSize = size ?? _paperSize),
+        )),
         FilledButton.icon(onPressed: _loading || _error != null ? null : _printReport,
-          icon: const Icon(Icons.print_outlined), label: const Text('Print / Save PDF')),
+          icon: const Icon(Icons.print), label: const Text('Print / Preview')),
+        OutlinedButton.icon(onPressed: _loading || _error != null ? null : _exportPdf,
+          icon: const Icon(Icons.picture_as_pdf), label: const Text('Export PDF')),
+        OutlinedButton.icon(onPressed: _loading || _error != null ? null : _copyCsv,
+          icon: const Icon(Icons.copy), label: const Text('Copy CSV')),
       ]),
       const SizedBox(height: 10),
       Text('Showing ${_date.format(_start)} to ${_date.format(_end.subtract(const Duration(days: 1)))}'),
@@ -207,10 +238,10 @@ class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
       else if (_error != null) Text('Could not read local records: $_error')
       else ...[
         Wrap(spacing: 12, runSpacing: 12, children: [
-          _metric('Sales in period', _money(total), Icons.point_of_sale_outlined, const Color(0xFF176B45)),
-          _metric('Collections received in period', _money(collected), Icons.payments_outlined, const Color(0xFF2279A5)),
-          _metric('Current balance of period sales', _money(balance), Icons.account_balance_wallet_outlined, const Color(0xFFB17B28)),
-          _metric('Sales transactions', '${periodSales.length}', Icons.receipt_long_outlined, const Color(0xFF7158A7)),
+          _metric('Sales in period', _money(total)),
+          _metric('Collections received in period', _money(collected)),
+          _metric('Current balance of period sales', _money(balance)),
+          _metric('Sales transactions', '${periodSales.length}'),
         ]),
         const SizedBox(height: 12),
         const Text('Collections include payments on older sales when received during this period. Current balances are not historical snapshots.',
@@ -218,19 +249,17 @@ class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
         const SizedBox(height: 22),
         Text('Sales transactions', style: Theme.of(context).textTheme.titleLarge),
         if (periodSales.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('No sales recorded in this period.')),
-        for (final s in periodSales) _recordCard(
-          icon: Icons.shopping_basket_outlined,
-          title: '${s.customerName.isEmpty ? "Unnamed customer" : s.customerName} • ${s.product}',
-          subtitle: '${s.createdAt}\nPaid to date: ${_money(s.amountPaid)} • Current balance: ${_money(s.consumerBalance)}',
-          amount: _money(s.total)),
+        for (final s in periodSales) Card(child: ListTile(
+          title: Text('${s.customerName.isEmpty ? "Unnamed customer" : s.customerName} • ${s.product}'),
+          subtitle: Text('${s.createdAt}\nPaid to date: ${_money(s.amountPaid)} • Current balance: ${_money(s.consumerBalance)}'),
+          isThreeLine: true, trailing: Text(_money(s.total), style: const TextStyle(fontWeight: FontWeight.bold)))),
         const SizedBox(height: 22),
         Text('Payment collections', style: Theme.of(context).textTheme.titleLarge),
         if (collections.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('No payments recorded in this period.')),
-        for (final e in collections) _recordCard(
-          icon: Icons.payments_outlined,
-          title: '${e.sale.customerName.isEmpty ? "Unnamed customer" : e.sale.customerName} • ${e.sale.product}',
-          subtitle: '${_date.format(e.date)} • ${e.method}${e.inferred ? " (date inferred)" : ""}',
-          amount: _money(e.amount)),
+        for (final e in collections) Card(child: ListTile(
+          title: Text('${e.sale.customerName.isEmpty ? "Unnamed customer" : e.sale.customerName} • ${e.sale.product}'),
+          subtitle: Text('${_date.format(e.date)} • ${e.method}${e.inferred ? " (date inferred)" : ""}'),
+          trailing: Text(_money(e.amount), style: const TextStyle(fontWeight: FontWeight.bold)))),
       ],
       const SizedBox(height: 80),
     ]);

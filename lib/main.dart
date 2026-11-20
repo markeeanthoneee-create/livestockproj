@@ -1,3 +1,4 @@
+import 'admin_page.dart';
 import 'thermal_receipts.dart';
 import 'daily_sales_collections.dart';
 import 'livestock_theme.dart';
@@ -155,6 +156,7 @@ class LocalDatabase {
 
   Database? _database;
   static const String _webSalesKey = 'meat_livestock_sales_v1';
+  static const String _webReconciliationArchiveKey = 'livestock_reconciled_sales_archive_v1';
   static const String _paymentTableSql = '''
     CREATE TABLE IF NOT EXISTS customer_payment_logs (
       payment_uuid TEXT PRIMARY KEY, transaction_uuid TEXT NOT NULL,
@@ -416,6 +418,7 @@ class LocalDatabase {
     for (final log in remoteLogs) {
       logsBySale.putIfAbsent(log.transactionUuid, () => []).add(log);
     }
+    final serverUuids = remoteSales.map((sale) => sale.transactionUuid).toSet();
     if (kIsWeb) {
       final rows = await _readWebRows();
       final byUuid = <String, Map<String, Object?>>{
@@ -455,11 +458,35 @@ class LocalDatabase {
         }
         row['payment_logs'] = existingLogs.values.toList();
       }
+      // A confirmed server snapshot is authoritative for previously synced sales.
+      // Archive (never silently destroy) records absent from MySQL.
+      // Pending offline sales and payment updates remain untouched.
+      final removed = rows.where((row) =>
+          row['sync_status'] == 'synced' &&
+          !serverUuids.contains((row['transaction_uuid'] ?? '').toString())).toList();
+      if (removed.isNotEmpty) {
+        final prefs = await SharedPreferences.getInstance();
+        final previous = prefs.getString(_webReconciliationArchiveKey);
+        final archive = previous == null ? <dynamic>[] : jsonDecode(previous) as List<dynamic>;
+        final archivedUuids = archive.whereType<Map>().map((r) => r['transaction_uuid'].toString()).toSet();
+        for (final row in removed) {
+          if (archivedUuids.add(row['transaction_uuid'].toString())) {
+            archive.add({...row, 'archived_at': DateTime.now().toIso8601String(),
+              'archive_reason': 'Previously synced sale absent from MySQL snapshot'});
+          }
+        }
+        final saved = await prefs.setString(_webReconciliationArchiveKey, jsonEncode(archive));
+        if (!saved) throw StateError('Could not preserve removed local records; reconciliation cancelled.');
+        rows.removeWhere((row) => removed.contains(row));
+      }
       await _writeWebRows(rows);
       return remoteSales.length;
     }
     final db = await database;
     await db.transaction((txn) async {
+      await txn.execute('''CREATE TABLE IF NOT EXISTS reconciled_sales_archive (
+        transaction_uuid TEXT PRIMARY KEY, archived_json TEXT NOT NULL, archived_at TEXT NOT NULL
+      )''');
       for (final sale in remoteSales) {
         if (sale.transactionUuid.isEmpty) continue;
         final existing = await txn.query('sales', columns: ['id', 'sync_status'],
@@ -470,6 +497,23 @@ class LocalDatabase {
         } else if (existing.first['sync_status'] == 'synced') {
           await txn.update('sales', map, where: 'transaction_uuid = ?', whereArgs: [sale.transactionUuid]);
         }
+      }
+      // Archive server-missing, previously synced SQLite sales and their logs
+      // inside the same transaction, then remove them from active local views.
+      final syncedRows = await txn.query('sales', where: 'sync_status = ?', whereArgs: ['synced']);
+      for (final row in syncedRows) {
+        final uuid = (row['transaction_uuid'] ?? '').toString();
+        if (serverUuids.contains(uuid)) continue;
+        final logs = await txn.query('customer_payment_logs',
+          where: 'transaction_uuid = ?', whereArgs: [uuid]);
+        await txn.insert('reconciled_sales_archive', {
+          'transaction_uuid': uuid,
+          'archived_json': jsonEncode({'sale': row, 'payment_logs': logs,
+            'archive_reason': 'Previously synced sale absent from MySQL snapshot'}),
+          'archived_at': DateTime.now().toIso8601String(),
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        await txn.delete('customer_payment_logs', where: 'transaction_uuid = ?', whereArgs: [uuid]);
+        await txn.delete('sales', where: 'transaction_uuid = ?', whereArgs: [uuid]);
       }
       for (final log in remoteLogs) {
         final existing = await txn.query('customer_payment_logs', columns: ['sync_status'],
@@ -695,6 +739,11 @@ class SalesSyncService {
         if (value is String) map[key] = double.parse(value);
       }
       sales.add(Sale.fromMap(map));
+    }
+    final uniqueSaleUuids = sales.map((s) => s.transactionUuid).toSet();
+    if (uniqueSaleUuids.length != sales.length ||
+        uniqueSaleUuids.any((uuid) => uuid.trim().isEmpty || uuid.startsWith('local-'))) {
+      throw StateError('Incomplete or duplicate server transaction IDs. Local records unchanged.');
     }
     final payments = <PaymentLog>[];
     for (final raw in decoded['payments'] as List) {
@@ -955,29 +1004,6 @@ class _LivestockEntrance extends StatelessWidget {
   }
 }
 
-class _LivestockAnimatedAmount extends StatelessWidget {
-  final double amount;
-  final bool money;
-  const _LivestockAnimatedAmount({required this.amount, this.money = true});
-
-  @override
-  Widget build(BuildContext context) {
-    final style = const TextStyle(fontSize: 23,
-        fontWeight: FontWeight.w800, color: Color(0xFF1B2B24));
-    if (MediaQuery.of(context).disableAnimations) {
-      return Text(money ? peso(amount) : amount.toStringAsFixed(0), style: style);
-    }
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(begin: 0, end: amount),
-      duration: const Duration(milliseconds: 850),
-      curve: Curves.easeOutCubic,
-      builder: (context, value, _) => Text(
-        money ? peso(value) : value.toStringAsFixed(0), style: style,
-      ),
-    );
-  }
-}
-
 // Presentation-only dropdown entrance. Native Flutter menu behavior is retained
 // on Android and Web; this widget never reads or writes business data.
 class _LivestockDropdownReveal extends StatelessWidget {
@@ -1014,6 +1040,7 @@ class _DashboardPageState extends State<DashboardPage> {
   List<Sale> sales = [];
   bool loading = true;
   int selectedTab = 0;
+  bool _sidebarCollapsed = false;
   String customerSearch = "";
   bool showOnlyOutstandingCustomers = false;
 
@@ -1818,6 +1845,7 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
+  // Navigation-only redesign: all existing tab indexes and callbacks are retained.
   Widget _menuItem({
     required int index,
     required IconData icon,
@@ -1826,34 +1854,46 @@ class _DashboardPageState extends State<DashboardPage> {
     required VoidCallback onTap,
   }) {
     final selected = selectedTab == index;
+    const foreground = Color(0xFFE7EAF2);
+    const muted = Color(0xFF9AA4B8);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFFE1F2E9) : Colors.transparent,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Material(
-          type: MaterialType.transparency,
-          child: ListTile(
-          selected: selected,
-          selectedTileColor: Colors.transparent,
-          shape: RoundedRectangleBorder(
+      padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12, vertical: 3),
+      child: Material(
+        color: selected ? const Color(0xFF293C56) : Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        child: Tooltip(
+          message: compact ? title : '',
+          child: InkWell(
             borderRadius: BorderRadius.circular(12),
-          ),
-          leading: Icon(icon, color: selected ? const Color(0xFF176B45) : null),
-          title: compact ? null : AnimatedDefaultTextStyle(
-            duration: const Duration(milliseconds: 220),
-            style: TextStyle(
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-              color: selected ? const Color(0xFF145C40) : const Color(0xFF42564B),
+            onTap: onTap,
+            child: SizedBox(
+              height: 46,
+              child: Row(
+                mainAxisAlignment: compact ? MainAxisAlignment.center : MainAxisAlignment.start,
+                children: [
+                  if (!compact) const SizedBox(width: 14),
+                  Icon(icon, size: 22, color: selected ? const Color(0xFF77D9B1) : muted),
+                  if (!compact) ...[
+                    const SizedBox(width: 13),
+                    Expanded(
+                      child: Text(title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                          color: selected ? Colors.white : foreground,
+                        ),
+                      ),
+                    ),
+                    if (selected)
+                      Container(width: 4, height: 22,
+                        decoration: BoxDecoration(color: const Color(0xFF77D9B1), borderRadius: BorderRadius.circular(4))),
+                    const SizedBox(width: 10),
+                  ],
+                ],
+              ),
             ),
-            child: Text(title),
-          ),
-          minLeadingWidth: 22,
-          onTap: onTap,
           ),
         ),
       ),
@@ -1869,131 +1909,121 @@ class _DashboardPageState extends State<DashboardPage> {
       (4, Icons.assessment_outlined, 'Reports'),
       (5, Icons.sync_outlined, 'Sync & Database'),
       (6, Icons.calendar_month_outlined, 'Daily Sales & Collections'),
+      (7, Icons.admin_panel_settings_outlined, 'Administrator'),
     ];
 
+    // Switch width atomically with compact children. Animating the width while
+    // rendering expanded labels causes RenderFlex overflow during collapse.
     return Container(
-      width: compact ? 250 : 258,
+      width: compact ? 76 : 264,
+      constraints: const BoxConstraints(minWidth: 0),
       decoration: const BoxDecoration(
-        color: Colors.white,
-        border: Border(right: BorderSide(color: Color(0xFFE6ECE8))),
+        color: Color(0xFF171C29),
+        border: Border(right: BorderSide(color: Color(0xFF30384A))),
       ),
       child: SafeArea(
-        child: SingleChildScrollView(
-          child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 22, 16, 22),
+              padding: EdgeInsets.fromLTRB(compact ? 12 : 12, 12, compact ? 12 : 8, 12),
               child: Row(
+                mainAxisAlignment: compact ? MainAxisAlignment.center : MainAxisAlignment.start,
                 children: [
                   Container(
-                    width: 44,
-                    height: 44,
+                    width: 38, height: 38,
                     decoration: BoxDecoration(
-                      color: const Color(0xFF176B45),
-                      borderRadius: BorderRadius.circular(13),
+                      color: const Color(0xFF236B50),
+                      borderRadius: BorderRadius.circular(12),
                     ),
-                    child: const Icon(
-                      Icons.agriculture,
-                      color: Colors.white,
-                      size: 26,
-                    ),
+                    child: const Icon(Icons.agriculture, color: Colors.white, size: 26),
                   ),
                   if (!compact) ...[
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 8),
                     const Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(
-                            'MEAT LIVESTOCK',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 14,
-                            ),
-                          ),
+                          Text('MEAT LIVESTOCK', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800)),
                           SizedBox(height: 3),
-                          Text(
-                            'Sales & Inventory',
-                            style: TextStyle(color: Colors.grey, fontSize: 12),
-                          ),
+                          Text('Sales & Inventory', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: Color(0xFF9AA4B8), fontSize: 11)),
                         ],
                       ),
+                    ),
+                    IconButton(
+                      constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                      padding: EdgeInsets.zero,
+                      tooltip: 'Collapse sidebar',
+                      onPressed: () => setState(() => _sidebarCollapsed = true),
+                      icon: const Icon(Icons.chevron_left, color: Color(0xFFBAC4D4)),
                     ),
                   ],
                 ],
               ),
             ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 0, 12, 8),
-              child: Text(
-                'WORKSPACE',
-                style: TextStyle(
-                  color: Colors.grey,
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 1.1,
-                ),
+            if (compact)
+              IconButton(
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                tooltip: 'Expand sidebar',
+                onPressed: () => setState(() => _sidebarCollapsed = false),
+                icon: const Icon(Icons.keyboard_double_arrow_right, color: Color(0xFFBAC4D4)),
+              ),
+            const Divider(color: Color(0xFF30384A), height: 1),
+            Expanded(
+              child: ListView(
+                primary: false,
+                shrinkWrap: false,
+                padding: const EdgeInsets.only(top: 12, bottom: 8),
+                children: [
+                  if (!compact)
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(24, 0, 12, 10),
+                      child: Text('WORKSPACE', style: TextStyle(color: Color(0xFF7E8AA0), fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 1.4)),
+                    ),
+                  ...menu.map((item) => _menuItem(
+                    index: item.$1,
+                    icon: item.$2,
+                    title: item.$3,
+                    compact: compact,
+                    onTap: () {
+                      setState(() => selectedTab = item.$1);
+                      closeDrawer();
+                    },
+                  )),
+                ],
               ),
             ),
-            ...menu.map(
-              (item) => _menuItem(
-                index: item.$1,
-                icon: item.$2,
-                title: item.$3,
-                compact: compact,
-                onTap: () {
-                  setState(() => selectedTab = item.$1);
-                  closeDrawer();
-                },
-              ),
-            ),
-            const SizedBox(height: 16),
+            const Divider(color: Color(0xFF30384A), height: 1),
             Padding(
-              padding: const EdgeInsets.all(14),
+              padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12, vertical: 8),
               child: Container(
-                padding: const EdgeInsets.all(12),
+                width: double.infinity,
+                padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 10, vertical: 8),
                 decoration: BoxDecoration(
-                  color: const Color(0xFFF0F6F2),
+                  color: const Color(0xFF232D3C),
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.cloud_sync_outlined,
-                      color: Color(0xFF176B45),
-                    ),
-                    if (!compact) ...[
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '$pendingCount pending sync',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 12,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            const Text(
-                              'Works offline',
-                              style: TextStyle(
-                                color: Colors.grey,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ],
+                child: compact
+                  ? Tooltip(message: '$pendingCount pending sync • Works offline', child: const Icon(Icons.cloud_sync_outlined, color: Color(0xFF77D9B1)))
+                  : Row(
+                      children: [
+                        const Icon(Icons.cloud_sync_outlined, color: Color(0xFF77D9B1)),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('$pendingCount pending sync', style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+                              const SizedBox(height: 3),
+                              const Text('Works offline', style: TextStyle(color: Color(0xFF9AA4B8), fontSize: 11)),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
-                  ],
-                ),
+                      ],
+                    ),
               ),
             ),
           ],
-          ),
         ),
       ),
     );
@@ -2262,28 +2292,6 @@ class _DashboardPageState extends State<DashboardPage> {
     ]);
   }
 
-  // Presentation-only dashboard. Reads existing Sale fields; never writes records.
-  Widget _modernMetric(String label, double value, IconData icon, Color accent, {bool money = true}) {
-    return Container(
-      padding: const EdgeInsets.all(19),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0xFFE4EBE7))),
-      child: Row(children: [
-        Container(width: 44, height: 44, decoration: BoxDecoration(
-          color: accent.withValues(alpha: 0.09), borderRadius: BorderRadius.circular(13)),
-          child: Icon(icon, color: accent, size: 22)),
-        const SizedBox(width: 14),
-        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(label, style: const TextStyle(fontSize: 11, color: Color(0xFF708078),
-            fontWeight: FontWeight.w700, letterSpacing: 0.6)),
-          const SizedBox(height: 6),
-          FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft,
-            child: _LivestockAnimatedAmount(amount: value, money: money)),
-        ])),
-      ]),
-    );
-  }
-
   Widget _dashboardContent() {
     final outstanding = sales.fold<double>(0, (sum, sale) => sum + sale.consumerBalance);
     final collected = sales.fold<double>(0, (sum, sale) => sum + sale.amountPaid);
@@ -2301,30 +2309,9 @@ class _DashboardPageState extends State<DashboardPage> {
     }
     const green = Color(0xFF176B45);
     return LayoutBuilder(builder: (context, size) {
-      final compact = size.maxWidth < 720;
-      final contentWidth = (size.maxWidth - 40).clamp(0.0, double.infinity);
-      final columns = contentWidth >= 900 ? 4 : contentWidth >= 430 ? 2 : 1;
-      final metricWidth = (contentWidth - (columns - 1) * 12) / columns;
       return ListView(padding: const EdgeInsets.all(20), children: [
-        Row(children: [
-          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Overview', style: TextStyle(fontSize: 29, fontWeight: FontWeight.w800,
-              color: Color(0xFF1B2B24))),
-            const SizedBox(height: 4),
-            const Text('Sales, collections and customer activity in one place',
-              style: TextStyle(color: Color(0xFF6C7B72))),
-          ])),
-          if (!compact) OutlinedButton.icon(
-            onPressed: () => setState(() => selectedTab = 4),
-            icon: const Icon(Icons.assessment_outlined), label: const Text('View reports')),
-        ]),
-        const SizedBox(height: 22),
-        Wrap(spacing: 12, runSpacing: 12, children: [
-          _LivestockEntrance(order: 0, child: SizedBox(width: metricWidth, child: _modernMetric('TOTAL SALES', totalSales, Icons.trending_up, green))),
-          _LivestockEntrance(order: 1, child: SizedBox(width: metricWidth, child: _modernMetric('COLLECTED', collected, Icons.account_balance_wallet_outlined, const Color(0xFF2868A4)))),
-          _LivestockEntrance(order: 2, child: SizedBox(width: metricWidth, child: _modernMetric('OUTSTANDING', outstanding, Icons.receipt_long_outlined, const Color(0xFFB66A20)))),
-          _LivestockEntrance(order: 3, child: SizedBox(width: metricWidth, child: _modernMetric('TRANSACTIONS', sales.length.toDouble(), Icons.shopping_bag_outlined, const Color(0xFF7356A4), money: false))),
-        ]),
+        const Text('Dashboard', style: TextStyle(fontSize: 29, fontWeight: FontWeight.w800, color: Color(0xFF1B2B24))),
+        const SizedBox(height: 16),
         if (mismatchedSales.isNotEmpty) ...[
           const SizedBox(height: 14),
           Card(
@@ -2498,6 +2485,8 @@ class _DashboardPageState extends State<DashboardPage> {
         return const LivestockReportsPage();
       case 6:
         return const DailySalesCollectionsPage();
+      case 7:
+        return const LivestockAdministratorPage();
       default:
         return ListView(padding: const EdgeInsets.all(24), children: [
           Text('Office Data Synchronization', style: Theme.of(context).textTheme.headlineSmall),
@@ -2547,6 +2536,9 @@ class _DashboardPageState extends State<DashboardPage> {
       drawer: wide
           ? null
           : Drawer(
+              width: MediaQuery.sizeOf(context).width < 300
+                  ? MediaQuery.sizeOf(context).width * 0.9
+                  : 280,
               child: _sidebar(
                 compact: false,
                 closeDrawer: () => Navigator.of(context).pop(),
@@ -2565,7 +2557,7 @@ class _DashboardPageState extends State<DashboardPage> {
           ? const Center(child: CircularProgressIndicator())
           : Row(
               children: [
-                if (wide) _sidebar(compact: false, closeDrawer: () {}),
+                if (wide) _sidebar(compact: _sidebarCollapsed, closeDrawer: () {}),
                 if (wide) const VerticalDivider(width: 1, thickness: 1),
                 Expanded(
                   child: Container(
@@ -2884,3 +2876,5 @@ class _CustomerCollectionHistoryPageState extends State<CustomerCollectionHistor
     ]),
   );
 }
+
+

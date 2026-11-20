@@ -24,7 +24,6 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
   final _date = DateFormat('yyyy-MM-dd');
   List<Sale> _sales = [];
   List<_CollectionEntry> _collections = [];
-  final Map<String, List<PaymentLog>> _paymentLogs = {};
   bool _loading = true;
   String? _error;
   String _kind = 'Sales';
@@ -33,6 +32,19 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
   DateTime? _customStart, _customEnd;
   String _customer = 'All customers';
   String _meatType = 'All meat types';
+  String _paperSize = 'Letter (Bond)';
+
+  bool get _thermalPaper => _paperSize == '58mm Thermal';
+
+  PdfPageFormat get _selectedPageFormat {
+    switch (_paperSize) {
+      case 'A4': return PdfPageFormat.a4;
+      case 'Legal (Bond)': return const PdfPageFormat(612, 1008);
+      case '58mm Thermal': return PdfPageFormat(58 * PdfPageFormat.mm, 297 * PdfPageFormat.mm);
+      default: return PdfPageFormat.letter;
+    }
+  }
+
 
   @override
   void initState() {
@@ -50,10 +62,8 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
     try {
       final sales = await LocalDatabase.instance.getSales();
       final entries = <_CollectionEntry>[];
-      final logsBySale = <String, List<PaymentLog>>{};
       for (final sale in sales) {
         final logs = await LocalDatabase.instance.getPaymentLogs(sale.transactionUuid);
-        logsBySale[sale.transactionUuid] = logs;
         final loggedTotal = logs.fold<double>(0, (sum, log) => sum + log.amount);
         // Current amountPaid includes subsequent payments. The residual is
         // the initial payment; its date is inferred from the sale date.
@@ -68,7 +78,7 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
         }
       }
       if (!mounted) return;
-      setState(() { _sales = sales; _collections = entries; _paymentLogs..clear()..addAll(logsBySale); _loading = false; });
+      setState(() { _sales = sales; _collections = entries; _loading = false; });
     } catch (e) {
       if (mounted) setState(() { _loading = false; _error = e.toString(); });
     }
@@ -148,6 +158,278 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
     return rows;
   }
 
+  // Compact on-screen view only. The full transaction columns remain in
+  // _transactionRows() for CSV and PDF exports.
+  String _paymentStatus(Sale sale) {
+    if (((sale.total - sale.amountPaid) - sale.consumerBalance).abs() > 0.01) {
+      return 'CHECK BALANCE';
+    }
+    if (sale.consumerBalance <= 0.005) return 'Paid';
+    if (sale.amountPaid <= 0.005) return 'Unpaid';
+    return 'Partial';
+  }
+
+  Future<void> _showSaleDetails(Sale sale) async {
+    final logs = await LocalDatabase.instance.getPaymentLogs(sale.transactionUuid);
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Transaction details'),
+        content: SizedBox(
+          width: 540,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _detailLine('Customer', sale.customerName),
+                _detailLine('Sale date', sale.createdAt),
+                _detailLine('Meat / product', sale.product),
+                _detailLine('Stall markings', sale.meatStallMarkings),
+                _detailLine('Reference', sale.transactionUuid),
+                _detailLine('Quantity (kg/head)', sale.quantity.toStringAsFixed(2)),
+                _detailLine('Unit price', _money.format(sale.price)),
+                const Divider(),
+                _detailLine('Sales', _money.format(sale.total)),
+                _detailLine('Paid', _money.format(sale.amountPaid)),
+                _detailLine('Balance', _money.format(sale.consumerBalance)),
+                _detailLine('Payment status', _paymentStatus(sale)),
+                const Divider(),
+                const Text('Additional payment history',
+                    style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                if (logs.isEmpty)
+                  const Text('No additional payment logs saved for this transaction.'),
+                for (final log in logs)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text('${log.paidAt}  •  ${_money.format(log.amount)}  •  ${log.method}'),
+                  ),
+                const SizedBox(height: 8),
+                const Text('Payment history lists additional logged payments. '
+                    'Initial sale payments may not have a separate payment log.',
+                    style: TextStyle(fontSize: 12)),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () => _printSaleReceipt(sale, logs),
+            icon: const Icon(Icons.print),
+            label: const Text('Print / Preview'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => _exportSaleReceipt(sale, logs),
+            icon: const Icon(Icons.picture_as_pdf),
+            label: const Text('Export PDF'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Compact 58mm receipt. No database changes and no ESC/POS commands.
+  Future<Uint8List> _thermalReceiptPdf(Sale sale, List<PaymentLog> logs) async {
+    final document = pw.Document();
+    pw.Widget item(String title, String value) => pw.Padding(
+      padding: const pw.EdgeInsets.symmetric(vertical: 2),
+      child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+        pw.Text(title, style: pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold)),
+        pw.Text(value, style: const pw.TextStyle(fontSize: 8)),
+      ]),
+    );
+    document.addPage(pw.MultiPage(
+      pageFormat: _selectedPageFormat,
+      margin: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      build: (_) => [
+        pw.Center(child: pw.Text('MEAT LIVESTOCK', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold))),
+        pw.Center(child: pw.Text('TRANSACTION RECEIPT', style: const pw.TextStyle(fontSize: 8))),
+        pw.Divider(),
+        item('Customer', sale.customerName),
+        item('Date', sale.createdAt),
+        item('Product', sale.product),
+        item('Stall', sale.meatStallMarkings),
+        item('Reference', sale.transactionUuid),
+        item('Quantity', sale.quantity.toStringAsFixed(2)),
+        item('Unit price', 'PHP ${sale.price.toStringAsFixed(2)}'),
+        pw.Divider(),
+        item('TOTAL', 'PHP ${sale.total.toStringAsFixed(2)}'),
+        item('PAID', 'PHP ${sale.amountPaid.toStringAsFixed(2)}'),
+        item('BALANCE', 'PHP ${sale.consumerBalance.toStringAsFixed(2)}'),
+        item('Status', _paymentStatus(sale)),
+        if (logs.isNotEmpty) ...[
+          pw.Divider(),
+          pw.Text('ADDITIONAL PAYMENTS', style: pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold)),
+          for (final log in logs)
+            item(log.paidAt, 'PHP ${log.amount.toStringAsFixed(2)} / ${log.method}'),
+        ],
+        pw.Divider(),
+        pw.Center(child: pw.Text('Thank you!', style: const pw.TextStyle(fontSize: 8))),
+      ],
+    ));
+    return document.save();
+  }
+
+  // Receipt generation is read-only and uses the selected sale's saved values.
+  Future<Uint8List> _saleReceiptPdf(Sale sale, List<PaymentLog> logs) async {
+    if (_thermalPaper) return _thermalReceiptPdf(sale, logs);
+    final document = pw.Document();
+    pw.Widget line(String label, String value) => pw.Padding(
+      padding: const pw.EdgeInsets.symmetric(vertical: 5),
+      child: pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          pw.SizedBox(width: 140, child: pw.Text(label,
+              style: pw.TextStyle(fontWeight: pw.FontWeight.bold))),
+          pw.Expanded(child: pw.Text(value)),
+        ],
+      ),
+    );
+    // Built-in PDF fonts do not reliably support the peso sign; use PHP.
+    String php(double amount) => 'PHP ${amount.toStringAsFixed(2)}';
+    document.addPage(pw.MultiPage(
+      pageFormat: _selectedPageFormat,
+      margin: const pw.EdgeInsets.all(36),
+      build: (context) => [
+        pw.Text('MEAT LIVESTOCK MANAGEMENT',
+            style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+        pw.SizedBox(height: 5),
+        pw.Text('Transaction Receipt', style: const pw.TextStyle(fontSize: 13)),
+        pw.Divider(),
+        line('Customer', sale.customerName),
+        line('Sale date', sale.createdAt),
+        line('Meat / product', sale.product),
+        line('Stall markings', sale.meatStallMarkings),
+        line('Reference', sale.transactionUuid),
+        line('Quantity (kg/head)', sale.quantity.toStringAsFixed(2)),
+        line('Unit price', php(sale.price)),
+        pw.Divider(),
+        line('Total sales', php(sale.total)),
+        line('Amount paid', php(sale.amountPaid)),
+        line('Remaining balance', php(sale.consumerBalance)),
+        line('Payment status', _paymentStatus(sale)),
+        pw.SizedBox(height: 14),
+        pw.Text('Additional Payment History',
+            style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
+        pw.SizedBox(height: 7),
+        if (logs.isEmpty)
+          pw.Text('No additional payment logs saved for this transaction.'),
+        for (final log in logs)
+          pw.Text('${log.paidAt}  |  ${php(log.amount)}  |  ${log.method}'),
+        pw.SizedBox(height: 12),
+        pw.Text('Payment history lists additional logged payments. Initial sale '
+            'payments may not have a separate payment log.',
+            style: const pw.TextStyle(fontSize: 9)),
+        pw.Text('Source: saved device records. Receipt does not modify records.',
+            style: const pw.TextStyle(fontSize: 9)),
+      ],
+    ));
+    return document.save();
+  }
+
+  Future<void> _printSaleReceipt(Sale sale, List<PaymentLog> logs) async {
+    try {
+      await Printing.layoutPdf(
+        onLayout: (_) => _saleReceiptPdf(sale, logs),
+        name: 'livestock_transaction_${sale.transactionUuid}',
+      );
+    } catch (e) {
+      _showError('Transaction printing failed: $e');
+    }
+  }
+
+  Future<void> _exportSaleReceipt(Sale sale, List<PaymentLog> logs) async {
+    try {
+      await Printing.sharePdf(
+        bytes: await _saleReceiptPdf(sale, logs),
+        filename: 'livestock_transaction_${sale.transactionUuid}.pdf',
+      );
+    } catch (e) {
+      _showError('Transaction PDF export failed: $e');
+    }
+  }
+
+  Widget _detailLine(String label, String value) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 5),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+      SelectableText(value),
+    ]),
+  );
+
+  Widget _compactTransactions() {
+    final sales = _filteredSales.toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    if (sales.isEmpty) {
+      return const Padding(padding: EdgeInsets.all(16),
+          child: Text('No matching records for this period.'));
+    }
+    return LayoutBuilder(builder: (context, constraints) {
+      final narrow = constraints.maxWidth < 780;
+      if (narrow) {
+        return Column(children: [
+          for (final sale in sales)
+            Card(child: Padding(padding: const EdgeInsets.all(12),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(sale.customerName, style: const TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 6),
+                Text('Sales: ${_money.format(sale.total)}'),
+                Text('Paid: ${_money.format(sale.amountPaid)}'),
+                Text('Balance: ${_money.format(sale.consumerBalance)}'),
+                Text('Status: ${_paymentStatus(sale)}'),
+                Align(alignment: Alignment.centerRight,
+                  child: TextButton.icon(onPressed: () => _showSaleDetails(sale),
+                    icon: const Icon(Icons.visibility_outlined),
+                    label: const Text('View details'))),
+              ]))),
+        ]);
+      }
+      return Column(children: [
+        const Padding(padding: EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+          child: Row(children: [
+            Expanded(flex: 3, child: Text('Customer', style: TextStyle(fontWeight: FontWeight.bold))),
+            Expanded(flex: 2, child: Text('Sales', style: TextStyle(fontWeight: FontWeight.bold))),
+            Expanded(flex: 2, child: Text('Paid', style: TextStyle(fontWeight: FontWeight.bold))),
+            Expanded(flex: 2, child: Text('Balance', style: TextStyle(fontWeight: FontWeight.bold))),
+            Expanded(flex: 2, child: Text('Status', style: TextStyle(fontWeight: FontWeight.bold))),
+            SizedBox(width: 95),
+          ])),
+        for (final sale in sales)
+          Container(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+            decoration: const BoxDecoration(border: Border(
+                bottom: BorderSide(color: Color(0xFFE1E8E3)))),
+            child: Row(children: [
+              Expanded(flex: 3, child: Text(sale.customerName,
+                  overflow: TextOverflow.ellipsis)),
+              Expanded(flex: 2, child: Text(_money.format(sale.total))),
+              Expanded(flex: 2, child: Text(_money.format(sale.amountPaid))),
+              Expanded(flex: 2, child: Text(_money.format(sale.consumerBalance))),
+              Expanded(flex: 2, child: Text(_paymentStatus(sale))),
+              TextButton(onPressed: () => _showSaleDetails(sale),
+                  child: const Text('View details')),
+            ]),
+          ),
+        const SizedBox(height: 10),
+        Row(children: [
+          const Expanded(flex: 3, child: Text('TOTAL',
+              style: TextStyle(fontWeight: FontWeight.bold))),
+          Expanded(flex: 2, child: Text(_money.format(sales.fold<double>(0, (a, s) => a + s.total)))),
+          Expanded(flex: 2, child: Text(_money.format(sales.fold<double>(0, (a, s) => a + s.amountPaid)))),
+          Expanded(flex: 2, child: Text(_money.format(sales.fold<double>(0, (a, s) => a + s.consumerBalance)))),
+          const Expanded(flex: 2, child: SizedBox()),
+          const SizedBox(width: 95),
+        ]),
+      ]);
+    });
+  }
+
   List<List<String>> _rows() {
     if (_kind == 'Sales & Balances per Transaction') return _transactionRows();
     if (_kind == 'Customer Statement') {
@@ -200,125 +482,64 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
       ];
     }
     return [
-      ['Sale date', 'Customer', 'Product', 'Quantity', 'Price (PHP)', 'Total (PHP)'],
+      ['Sale date', 'Customer', 'Product', 'Quantity', 'Price (PHP)',
+       'Total (PHP)', 'Paid (PHP)', 'Balance (PHP)', 'Payment status'],
       for (final s in _filteredSales)
         [s.createdAt, s.customerName, s.product, s.quantity.toStringAsFixed(2),
-         s.price.toStringAsFixed(2), s.total.toStringAsFixed(2)],
+         s.price.toStringAsFixed(2), s.total.toStringAsFixed(2),
+         s.amountPaid.toStringAsFixed(2), s.consumerBalance.toStringAsFixed(2),
+         (s.total - s.amountPaid - s.consumerBalance).abs() > 0.01
+             ? 'CHECK BALANCE'
+             : s.consumerBalance <= 0.005
+                 ? 'Paid'
+                 : s.amountPaid <= 0.005 ? 'Unpaid' : 'Partial'],
     ];
-  }
-
-  List<List<String>> _paymentHistory(Sale sale) {
-    final logs = [...?_paymentLogs[sale.transactionUuid]]
-      ..sort((a, b) => a.paidAt.compareTo(b.paidAt));
-    final logged = logs.fold<double>(0, (sum, log) => sum + log.amount);
-    final initial = sale.amountPaid - logged;
-    final rows = <List<String>>[
-      ['Payment date', 'Description', 'Payment (PHP)', 'Balance after (PHP)'],
-    ];
-    var running = sale.total;
-    if (initial > 0.005) {
-      running -= initial;
-      rows.add([sale.createdAt, 'Initial payment (date inferred)',
-        initial.toStringAsFixed(2), running.toStringAsFixed(2)]);
-    }
-    for (final log in logs) {
-      running -= log.amount;
-      rows.add([log.paidAt, log.method, log.amount.toStringAsFixed(2),
-        running.toStringAsFixed(2)]);
-    }
-    if (rows.length == 1) rows.add(['-', 'No recorded payments', '0.00', sale.total.toStringAsFixed(2)]);
-    return rows;
-  }
-
-  String _transactionStatus(Sale sale) {
-    if ((sale.total - sale.amountPaid - sale.consumerBalance).abs() > 0.01) return 'CHECK BALANCE';
-    if (sale.consumerBalance <= 0.005) return 'Paid';
-    return sale.amountPaid <= 0.005 ? 'Unpaid' : 'Partial';
-  }
-
-  String _fullyPaidDate(Sale sale) {
-    if (_transactionStatus(sale) != 'Paid') return 'Not fully paid / unverified';
-    final rows = _paymentHistory(sale).skip(1).where((r) => r[0] != '-').toList();
-    if (rows.isEmpty) return 'Unknown';
-    var running = sale.total;
-    for (final row in rows) {
-      running -= double.tryParse(row[2]) ?? 0;
-      if (running <= 0.005) return row[1].contains('inferred') ? '${row[0]} (inferred)' : row[0];
-    }
-    return 'Unknown (incomplete payment history)';
-  }
-
-  Future<Uint8List> _singleTransactionPdf(Sale sale) async {
-    final doc = pw.Document();
-    final history = _paymentHistory(sale);
-    doc.addPage(pw.MultiPage(pageFormat: PdfPageFormat.a4,
-      margin: const pw.EdgeInsets.all(32), build: (_) => [
-      pw.Text('MEAT LIVESTOCK MANAGEMENT', style: pw.TextStyle(fontSize: 17, fontWeight: pw.FontWeight.bold)),
-      pw.SizedBox(height: 8),
-      pw.Text('Complete Transaction & Payment Statement', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-      pw.SizedBox(height: 12),
-      pw.Text('Customer: ${sale.customerName}'),
-      pw.Text('Transaction reference: ${sale.transactionUuid}'),
-      pw.Text('Sale date: ${sale.createdAt}'),
-      pw.Text('Product: ${sale.product} | Stall markings: ${sale.meatStallMarkings}'),
-      pw.Text('Quantity: ${sale.quantity.toStringAsFixed(2)} | Unit price: PHP ${sale.price.toStringAsFixed(2)}'),
-      pw.SizedBox(height: 8),
-      pw.Text('Total sale: PHP ${sale.total.toStringAsFixed(2)}'),
-      pw.Text('Total paid (saved): PHP ${sale.amountPaid.toStringAsFixed(2)}'),
-      pw.Text('Remaining balance (saved): PHP ${sale.consumerBalance.toStringAsFixed(2)}'),
-      pw.Text('Status: ${_transactionStatus(sale)}'),
-      pw.Text('Fully paid on: ${_fullyPaidDate(sale)}'),
-      pw.SizedBox(height: 16),
-      pw.Text('Payment history', style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-      pw.SizedBox(height: 6),
-      pw.TableHelper.fromTextArray(headers: history.first, data: history.skip(1).toList(),
-        headerDecoration: const pw.BoxDecoration(color: PdfColors.grey300),
-        headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 9),
-        cellStyle: const pw.TextStyle(fontSize: 8)),
-      pw.SizedBox(height: 12),
-      pw.Text('Read-only statement from this device. Initial payment dates may be inferred. Older missing payment logs may prevent full historical reconstruction.', style: const pw.TextStyle(fontSize: 8)),
-    ]));
-    return doc.save();
-  }
-
-  Future<void> _showTransaction(Sale sale) async {
-    final history = _paymentHistory(sale);
-    if (!mounted) return;
-    await showDialog<void>(context: context, builder: (dialogContext) => AlertDialog(
-      title: const Text('Complete Transaction Summary'),
-      content: SizedBox(width: 760, child: SingleChildScrollView(child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-        SelectableText('Customer: ${sale.customerName}\nReference: ${sale.transactionUuid}\nSale date: ${sale.createdAt}\nProduct: ${sale.product}\nStall markings: ${sale.meatStallMarkings}\nQuantity: ${sale.quantity.toStringAsFixed(2)} | Unit price: ${_money.format(sale.price)}'),
-        const SizedBox(height: 12),
-        Text('Total: ${_money.format(sale.total)}    Paid: ${_money.format(sale.amountPaid)}    Balance: ${_money.format(sale.consumerBalance)}'),
-        Text('Status: ${_transactionStatus(sale)}'),
-        Text('Fully paid on: ${_fullyPaidDate(sale)}'),
-        const SizedBox(height: 14),
-        const Text('Payment history', style: TextStyle(fontWeight: FontWeight.bold)),
-        SingleChildScrollView(scrollDirection: Axis.horizontal, child: DataTable(
-          columns: [for (final heading in history.first) DataColumn(label: Text(heading))],
-          rows: [for (final row in history.skip(1)) DataRow(cells: [for (final value in row) DataCell(Text(value))])],
-        )),
-        const Text('Initial payment dates may be inferred. Missing older payment logs can affect the history.', style: TextStyle(fontSize: 12)),
-      ]))),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Close')),
-        FilledButton.icon(onPressed: () async {
-          try { await Printing.layoutPdf(onLayout: (_) => _singleTransactionPdf(sale), name: 'transaction_${sale.transactionUuid}'); }
-          catch (e) { _showError('Printing failed: $e'); }
-        }, icon: const Icon(Icons.print), label: const Text('Print transaction')),
-      ],
-    ));
   }
 
   String _csvCell(String s) => '"${s.replaceAll('"', '""')}"';
   String _csv() => _rows().map((row) => row.map(_csvCell).join(',')).join('\r\n');
 
+  // Thermal report: one transaction/entry per block, never an 11-column table.
+  Future<Uint8List> _thermalReportPdf() async {
+    final document = pw.Document();
+    final rows = _rows();
+    final headings = rows.first;
+    final blocks = <pw.Widget>[
+      pw.Center(child: pw.Text('MEAT LIVESTOCK', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold))),
+      pw.Center(child: pw.Text('$_kind REPORT', style: const pw.TextStyle(fontSize: 8))),
+      pw.Text(_rangeLabel, style: const pw.TextStyle(fontSize: 7)),
+      pw.Text('Customer: $_customer', style: const pw.TextStyle(fontSize: 7)),
+      pw.Divider(),
+    ];
+    for (final row in rows.skip(1)) {
+      blocks.add(pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+        for (var i = 0; i < headings.length && i < row.length; i++)
+          if (row[i].trim().isNotEmpty)
+            pw.Padding(padding: const pw.EdgeInsets.only(bottom: 2),
+              child: pw.Text('${headings[i]}: ${row[i]}', style: const pw.TextStyle(fontSize: 7))),
+        pw.Divider(),
+      ]));
+    }
+    blocks.addAll([
+      pw.Text('Sales: PHP ${_salesTotal.toStringAsFixed(2)}', style: const pw.TextStyle(fontSize: 7)),
+      pw.Text('Collected: PHP ${_collectionsTotal.toStringAsFixed(2)}', style: const pw.TextStyle(fontSize: 7)),
+      pw.Text('Balance: PHP ${_balanceTotal.toStringAsFixed(2)}', style: const pw.TextStyle(fontSize: 7)),
+    ]);
+    document.addPage(pw.MultiPage(
+      pageFormat: _selectedPageFormat,
+      margin: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      build: (_) => blocks,
+    ));
+    return document.save();
+  }
+
   Future<Uint8List> _pdfBytes() async {
+    if (_thermalPaper) return _thermalReportPdf();
     final document = pw.Document();
     final rows = _rows();
     document.addPage(pw.MultiPage(
-      pageFormat: _kind == 'Sales & Balances per Transaction' ? PdfPageFormat.a3.landscape : PdfPageFormat.a4,
+      pageFormat: (_kind == 'Sales & Balances per Transaction' || _rows().first.length > 7)
+          ? _selectedPageFormat.landscape : _selectedPageFormat,
       margin: const pw.EdgeInsets.all(30),
       build: (context) => [
         pw.Text('MEAT LIVESTOCK MANAGEMENT', style: pw.TextStyle(fontSize: 17, fontWeight: pw.FontWeight.bold)),
@@ -366,6 +587,48 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
     if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  // Same all-record Overview totals previously displayed on Dashboard.
+  // Read-only: uses the loaded device sales and does not change sync flags.
+  Widget _reportsOverview() {
+    final total = _sales.fold<double>(0, (v, s) => v + s.total);
+    final collected = _sales.fold<double>(0, (v, s) => v + s.amountPaid);
+    final outstanding = _sales.fold<double>(0, (v, s) => v + s.consumerBalance);
+    Widget metric(String title, String value, IconData icon, Color color) =>
+        Container(
+          width: 250,
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(color: Colors.white,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0xFFE4EBE7))),
+          child: Row(children: [
+            Icon(icon, color: color, size: 26),
+            const SizedBox(width: 12),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: const TextStyle(fontSize: 11,
+                  fontWeight: FontWeight.w700, color: Color(0xFF708078))),
+                const SizedBox(height: 5),
+                FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft,
+                  child: Text(value, style: const TextStyle(fontSize: 23,
+                    fontWeight: FontWeight.w800))),
+              ])),
+          ]),
+        );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const Text('Overview', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 5),
+      const Text('All recorded sales, collections and customer activity'),
+      const SizedBox(height: 14),
+      if (_loading) const LinearProgressIndicator()
+      else if (_error == null) Wrap(spacing: 12, runSpacing: 12, children: [
+        metric('TOTAL SALES', _money.format(total), Icons.trending_up, const Color(0xFF176B45)),
+        metric('COLLECTED', _money.format(collected), Icons.account_balance_wallet_outlined, const Color(0xFF2868A4)),
+        metric('OUTSTANDING', _money.format(outstanding), Icons.receipt_long_outlined, const Color(0xFFB66A20)),
+        metric('TRANSACTIONS', '${_sales.length}', Icons.shopping_bag_outlined, const Color(0xFF7356A4)),
+      ]),
+    ]);
+  }
+
   @override
   Widget build(BuildContext context) {
     final names = <String>{for (final s in _sales) if (s.customerName.trim().isNotEmpty) s.customerName.trim()}.toList()..sort();
@@ -375,15 +638,16 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
       const SizedBox(height: 8),
       const Text('Read-only reports from saved device records. No server connection is required to print.'),
       const SizedBox(height: 16),
+      _reportsOverview(),
+      const SizedBox(height: 20),
       Wrap(spacing: 12, runSpacing: 12, children: [
-        SizedBox(width: 275, child: DropdownButtonFormField<String>(
-          isExpanded: true,
-          initialValue: _kind, decoration: const InputDecoration(labelText: 'Report type', border: OutlineInputBorder()),
-          items: ['Sales', 'Sales & Balances per Transaction', 'Collections', 'Summary', 'Balances', 'Customer Statement'].map((v) => DropdownMenuItem(value: v, child: Text(v, overflow: TextOverflow.ellipsis))).toList(),
+        SizedBox(width: 210, child: DropdownButtonFormField<String>(
+          initialValue: _kind, isExpanded: true, decoration: const InputDecoration(labelText: 'Report type', border: OutlineInputBorder()),
+          items: ['Sales', 'Sales & Balances per Transaction', 'Collections', 'Summary', 'Balances', 'Customer Statement'].map((v) => DropdownMenuItem(value: v, child: Text(v, maxLines: 1, overflow: TextOverflow.ellipsis))).toList(),
           onChanged: (v) => setState(() => _kind = v ?? _kind))),
         SizedBox(width: 180, child: DropdownButtonFormField<String>(
-          initialValue: _period, decoration: const InputDecoration(labelText: 'Period', border: OutlineInputBorder()),
-          items: ['Daily', 'Weekly', 'Monthly', 'Custom'].map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
+          initialValue: _period, isExpanded: true, decoration: const InputDecoration(labelText: 'Period', border: OutlineInputBorder()),
+          items: ['Daily', 'Weekly', 'Monthly', 'Custom'].map((v) => DropdownMenuItem(value: v, child: Text(v, maxLines: 1, overflow: TextOverflow.ellipsis))).toList(),
           onChanged: (v) => setState(() => _period = v ?? _period))),
         SizedBox(width: 230, child: DropdownButtonFormField<String>(
           initialValue: _customer, isExpanded: true,
@@ -391,10 +655,10 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
           items: ['All customers', ...names].map((v) => DropdownMenuItem(value: v, child: Text(v, overflow: TextOverflow.ellipsis))).toList(),
           onChanged: (v) => setState(() => _customer = v ?? _customer))),
         SizedBox(width: 210, child: DropdownButtonFormField<String>(
-          initialValue: _meatType,
+          initialValue: _meatType, isExpanded: true,
           decoration: const InputDecoration(labelText: 'Meat type', border: OutlineInputBorder()),
           items: ['All meat types', 'Pork', 'Beef', 'Chicken', 'Other Products']
-              .map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
+              .map((v) => DropdownMenuItem(value: v, child: Text(v, maxLines: 1, overflow: TextOverflow.ellipsis))).toList(),
           onChanged: (v) => setState(() => _meatType = v ?? _meatType))),
         OutlinedButton.icon(onPressed: () async {
           final picked = await showDatePicker(context: context, initialDate: _selected,
@@ -424,7 +688,14 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
           Chip(label: Text('Current balances: ${_money.format(_balanceTotal)}')),
         ]),
         const SizedBox(height: 10),
-        Wrap(spacing: 8, runSpacing: 8, children: [
+        Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          SizedBox(width: 180, child: DropdownButtonFormField<String>(
+            value: _paperSize, isExpanded: true,
+            decoration: const InputDecoration(labelText: 'Paper size', border: OutlineInputBorder()),
+            items: ['Letter (Bond)', 'Legal (Bond)', 'A4', '58mm Thermal']
+                .map((size) => DropdownMenuItem(value: size, child: Text(size))).toList(),
+            onChanged: (size) => setState(() => _paperSize = size ?? _paperSize),
+          )),
           FilledButton.icon(onPressed: _print, icon: const Icon(Icons.print), label: const Text('Print / Preview')),
           OutlinedButton.icon(onPressed: _sharePdf, icon: const Icon(Icons.picture_as_pdf), label: const Text('Export PDF')),
           OutlinedButton.icon(onPressed: _copyCsv, icon: const Icon(Icons.copy), label: const Text('Copy CSV')),
@@ -442,26 +713,15 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
           const SizedBox(height: 8),
         ],
         const SizedBox(height: 12),
-        if (_kind == 'Sales & Balances per Transaction') ...[
-          const Text('Select View details to see all payments for one sale, including later payments outside the sale-date filter.'),
-          const SizedBox(height: 8),
+        if (_kind == 'Sales & Balances per Transaction' || _kind == 'Sales')
+          _compactTransactions()
+        else ...[
           SingleChildScrollView(scrollDirection: Axis.horizontal, child: DataTable(
-            columns: const [DataColumn(label: Text('Sale date')), DataColumn(label: Text('Customer')),
-              DataColumn(label: Text('Product')), DataColumn(label: Text('Sales')),
-              DataColumn(label: Text('Paid')), DataColumn(label: Text('Balance')),
-              DataColumn(label: Text('Status')), DataColumn(label: Text('Details'))],
-            rows: [for (final sale in (_filteredSales.toList()..sort((a,b) => b.createdAt.compareTo(a.createdAt))))
-              DataRow(cells: [DataCell(Text(sale.createdAt)), DataCell(Text(sale.customerName)),
-                DataCell(Text(sale.product)), DataCell(Text(_money.format(sale.total))),
-                DataCell(Text(_money.format(sale.amountPaid))), DataCell(Text(_money.format(sale.consumerBalance))),
-                DataCell(Text(_transactionStatus(sale))),
-                DataCell(TextButton(onPressed: () => _showTransaction(sale), child: const Text('View details')))])],
+            columns: [for (final heading in rows.first) DataColumn(label: Text(heading))],
+            rows: [for (final row in rows.skip(1)) DataRow(cells: [for (final value in row) DataCell(Text(value))])],
           )),
-        ] else SingleChildScrollView(scrollDirection: Axis.horizontal, child: DataTable(
-          columns: [for (final heading in rows.first) DataColumn(label: Text(heading))],
-          rows: [for (final row in rows.skip(1)) DataRow(cells: [for (final value in row) DataCell(Text(value))])],
-        )),
-        if (rows.length == 1) const Padding(padding: EdgeInsets.all(16), child: Text('No matching records for this period.')),
+          if (rows.length == 1) const Padding(padding: EdgeInsets.all(16), child: Text('No matching records for this period.')),
+        ],
       ],
     ]);
   }
