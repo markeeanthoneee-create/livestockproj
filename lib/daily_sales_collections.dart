@@ -193,8 +193,10 @@ class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
           entry.amount.toStringAsFixed(2), ''].map(csv).join(','),
     ];
     await Clipboard.setData(ClipboardData(text: lines.join('\r\n')));
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Daily Sales & Collections CSV copied to clipboard.')));
+    }
   }
 
   @override
@@ -218,7 +220,7 @@ class _DailySalesCollectionsPageState extends State<DailySalesCollectionsPage> {
         OutlinedButton.icon(onPressed: _pickDate, icon: const Icon(Icons.event), label: Text(_date.format(_anchor))),
         OutlinedButton.icon(onPressed: _loading ? null : _refresh, icon: const Icon(Icons.refresh), label: const Text('Refresh')),
         SizedBox(width: 225, child: DropdownButtonFormField<String>(
-          value: _paperSize, isExpanded: true,
+          initialValue: _paperSize, isExpanded: true,
           decoration: const InputDecoration(labelText: 'Paper size', border: OutlineInputBorder()),
           items: ['58mm Thermal', 'Letter (Bond)', 'Legal (Bond)', 'A4']
               .map((size) => DropdownMenuItem(value: size, child: Text(size))).toList(),

@@ -15,7 +15,12 @@ class ThermalReceipts {
   static const _columns = 32; // Standard 58mm paper, Font A
   static bool get supported => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
-  static String _clean(String s) => s.replaceAll(RegExp(r'[^\x20-\x7E]'), '?');
+  static String _clean(String s) => s
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll('₱', 'PHP ')
+      .replaceAll(RegExp(r'[–—]'), '-')
+      .replaceAll(RegExp(r'[^\x0A\x20-\x7E]'), '');
   static String _short(String s, [int max = _columns]) => _clean(s).length <= max ? _clean(s) : _clean(s).substring(0, max);
   static String _center(String s) { final v = _short(s); return ' ' * ((_columns - v.length) ~/ 2) + v; }
   static String _pair(String a, String b) {
@@ -28,7 +33,13 @@ class ThermalReceipts {
     _center('MEAT LIVESTOCK'), _center('MANAGEMENT'), _center(title),
     '-' * _columns, ...lines, '-' * _columns,
     _center('Thank you!'), '', '', '',
-  ].join('\n');
+  ].expand((line) {
+    final clean = _clean(line);
+    return clean.split('\n').expand((part) => part.isEmpty
+        ? <String>['']
+        : <String>[for (int i = 0; i < part.length; i += _columns)
+            part.substring(i, i + _columns < part.length ? i + _columns : part.length)]);
+  }).join('\n');
 
   static Future<String> _saleText(Sale sale) async {
     final logs = await LocalDatabase.instance.getPaymentLogs(sale.transactionUuid);

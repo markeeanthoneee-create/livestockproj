@@ -690,7 +690,7 @@ class _LivestockReportsPageState extends State<LivestockReportsPage> {
         const SizedBox(height: 10),
         Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
           SizedBox(width: 180, child: DropdownButtonFormField<String>(
-            value: _paperSize, isExpanded: true,
+            initialValue: _paperSize, isExpanded: true,
             decoration: const InputDecoration(labelText: 'Paper size', border: OutlineInputBorder()),
             items: ['Letter (Bond)', 'Legal (Bond)', 'A4', '58mm Thermal']
                 .map((size) => DropdownMenuItem(value: size, child: Text(size))).toList(),
